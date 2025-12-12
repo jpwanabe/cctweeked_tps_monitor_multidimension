@@ -1,0 +1,385 @@
+-------------------------
+-- CONFIG
+-------------------------
+local monitorSide     = "right"  -- side the advanced monitor is on
+local UPDATE_INTERVAL = 10       -- seconds between refreshes
+local TEXT_SCALE      = 0.5      -- monitor text scale (0.5 = more rows)
+local TWO_COLUMN_WIDTH = 60      -- enable 2-column mode when monitor width >= this
+
+-------------------------
+-- PERIPHERALS
+-------------------------
+local mon = peripheral.wrap(monitorSide)
+if not mon then
+    error("No monitor on side '" .. monitorSide .. "'")
+end
+mon.setTextScale(TEXT_SCALE)
+mon.setBackgroundColor(colors.black)
+mon.clear()
+
+-------------------------
+-- HELPERS
+-------------------------
+
+-- run "neoforge tps" (no leading / in commands.exec)
+local function runTpsCommand()
+    local ok, out = commands.exec("neoforge tps")
+    if not ok then
+        return nil, "Command failed"
+    end
+    return out
+end
+
+-- clean up/shorten dimension names for display
+local function prettifyName(name)
+    -- 1) FTB private bases:
+    --    ftbteambases:private_for_jpwanabe_20251103_005926
+    --    private_for_biell_s_20251126_132010
+    local cleaned =
+        name:match("private_for_([A-Za-z0-9_]+)_%d+_%d+") or
+        name:match("private_for_([A-Za-z0-9_]+)_%d+")      or
+        name:match("private_for_([A-Za-z0-9_]+)")
+
+    if cleaned then
+        name = cleaned
+    end
+
+    -- 2) Drop namespace prefixes like "ftbteambases:" or "compactmachines:"
+    name = name:gsub("^[^:]+:", "")
+
+    -- 3) Optionally make it a bit nicer: turn underscores into spaces
+    name = name:gsub("_", " ")
+
+    return name
+end
+
+-- parse "neoforge tps" output lines into { rawName, displayName, tps, ms, isOverall }
+local function parseTpsLines(lines)
+    local worlds = {}
+
+    for _, line in ipairs(lines) do
+        -- match: "Something: 20.000 TPS (0.281 ms/tick)"
+        local name, tpsStr, msStr =
+            line:match("^(.+):%s+([%d%.]+)%s+TPS%s+%(([%d%.]+)%s+ms/tick%)$")
+
+        if name and tpsStr and msStr then
+            local tps = tonumber(tpsStr)
+            local ms  = tonumber(msStr)
+            if tps and ms then
+                local displayName = prettifyName(name)
+                local isOverall = displayName:lower() == "overall"
+
+                table.insert(worlds, {
+                    rawName     = name,
+                    displayName = displayName,
+                    tps         = tps,
+                    ms          = ms,
+                    isOverall   = isOverall,
+                })
+            end
+        end
+    end
+
+    return worlds
+end
+
+-- sort by lowest TPS; if equal, highest ms/tick first
+local function sortWorlds(worlds)
+    table.sort(worlds, function(a, b)
+        if a.tps == b.tps then
+            return a.ms > b.ms
+        end
+        return a.tps < b.tps
+    end)
+end
+
+-- color by TPS (for text when not highlighted)
+local function tpsColorText(tps)
+    if tps >= 19.5 then
+        return colors.green
+    elseif tps >= 15 then
+        return colors.yellow
+    elseif tps >= 10 then
+        return colors.orange
+    else
+        return colors.red
+    end
+end
+
+-- background highlight color for TPS < 20
+-- extra lime at the "good" end so ~15 TPS is greener than yellow
+local highlightPalette = { colors.red, colors.orange, colors.yellow, colors.lime, colors.lime }
+
+local function highlightColor(tps)
+    if tps >= 20 then
+        return nil -- no highlight for perfect TPS
+    end
+    if tps <= 5 then
+        return colors.red
+    end
+
+    -- Map 5..20 TPS to palette indices 1..#highlightPalette
+    local ratio = (tps - 5) / (20 - 5)  -- 0..1
+    local idx = math.floor(ratio * #highlightPalette) + 1
+    if idx < 1 then idx = 1 end
+    if idx > #highlightPalette then idx = #highlightPalette end
+    return highlightPalette[idx]
+end
+
+-- draw header; returns first row index for world list
+local function drawHeader(overall, twoColumn)
+    mon.setBackgroundColor(colors.black)
+    mon.clear()
+
+    local w, _ = mon.getSize()
+
+    -- Title
+    mon.setTextColor(colors.cyan)
+    mon.setCursorPos(1, 1)
+    mon.write("TPS Monitor (neoforge tps)")
+
+    local currentRow = 2
+
+    -- Overall line, centered
+    if overall then
+        local text = string.format("Overall: %5.3f TPS (%5.3f ms)", overall.tps, overall.ms)
+        local startX = math.max(1, math.floor((w - #text) / 2) + 1)
+        mon.setCursorPos(startX, currentRow)
+        mon.setTextColor(tpsColorText(overall.tps))
+        mon.write(text)
+        currentRow = currentRow + 1
+
+        -- Separator line
+        mon.setTextColor(colors.lightGray)
+        mon.setCursorPos(1, currentRow)
+        mon.write(string.rep("-", w))
+        currentRow = currentRow + 1
+    end
+
+    -- Column header row
+    mon.setTextColor(colors.lightGray)
+    if twoColumn and w >= TWO_COLUMN_WIDTH then
+        local leftWidth = math.floor((w - 1) / 2)
+        local dividerX  = leftWidth + 1
+        local rightWidth = w - dividerX
+
+        -- left column header
+        mon.setCursorPos(1, currentRow)
+        mon.write("Dim")
+        if leftWidth >= 18 then
+            mon.setCursorPos(leftWidth - 17, currentRow)
+            mon.write("TPS    ms/tick")
+        end
+
+        -- vertical divider
+        mon.setCursorPos(dividerX, currentRow)
+        mon.write("|")
+
+        -- right column header
+        mon.setCursorPos(dividerX + 1, currentRow)
+        mon.write("Dim")
+        if rightWidth >= 18 then
+            mon.setCursorPos(dividerX + 1 + rightWidth - 17, currentRow)
+            mon.write("TPS    ms/tick")
+        end
+    else
+        -- single-column header
+        mon.setCursorPos(1, currentRow)
+        mon.write("Dim")
+        mon.setCursorPos(w - 17, currentRow)
+        mon.write("TPS    ms/tick")
+    end
+
+    return currentRow + 1
+end
+
+-- draw one world segment in a column [xStart .. xStart+width-1] on a given row
+local function drawWorldSegment(world, xStart, width, row)
+    local name = world.displayName or world.rawName
+    local tps  = world.tps
+    local ms   = world.ms
+
+    local maxNameLen = width - 18
+    if maxNameLen < 3 then maxNameLen = 3 end
+    if #name > maxNameLen then
+        name = name:sub(1, maxNameLen - 1) .. "…"
+    end
+
+    local tpsStr = string.format("%5.3f", tps)
+    local msStr  = string.format("%7.3f", ms)
+
+    local bg = highlightColor(tps)
+    if bg then
+        mon.setBackgroundColor(bg)
+    else
+        mon.setBackgroundColor(colors.black)
+    end
+
+    -- Decide text colors for this segment
+    local nameColor   = colors.white
+    local tpsColorTxt = tpsColorText(tps)
+    local msColor     = colors.lightGray
+
+    if bg then
+        -- highlighted rows: everything black for contrast
+        nameColor   = colors.black
+        tpsColorTxt = colors.black
+        msColor     = colors.black
+    end
+
+    -- Clear this segment
+    mon.setCursorPos(xStart, row)
+    mon.setTextColor(nameColor)
+    mon.write(string.rep(" ", width))
+
+    -- Name
+    mon.setCursorPos(xStart, row)
+    mon.write(name)
+
+    -- TPS + ms/tick
+    if width >= 18 then
+        local tpsX = xStart + width - 17
+        mon.setCursorPos(tpsX, row)
+        mon.setTextColor(tpsColorTxt)
+        mon.write(tpsStr)
+        mon.setTextColor(msColor)
+        mon.write("  " .. msStr)
+    end
+end
+
+-- single-column layout (fallback for narrow monitors)
+local function drawWorldsSingle(list, overall)
+    local w, h = mon.getSize()
+    local rowStart = drawHeader(overall, false)
+    local rowsAvail = h - rowStart + 1
+    if rowsAvail <= 0 then return end
+
+    sortWorlds(list)
+
+    local idx = 1
+    for row = rowStart, h do
+        local world = list[idx]
+        if not world then break end
+
+        drawWorldSegment(world, 1, w, row)
+        idx = idx + 1
+    end
+
+    -- Time stamp at bottom-right
+    mon.setBackgroundColor(colors.black)
+    local time = textutils.formatTime(os.time(), true)
+    mon.setTextColor(colors.gray)
+    mon.setCursorPos(w - (#time - 1), h)
+    mon.write(time)
+end
+
+-- two-column layout for wide monitors
+local function drawWorldsTwoColumn(list, overall)
+    local w, h = mon.getSize()
+    local rowStart = drawHeader(overall, true)
+    local rowsAvail = h - rowStart + 1
+    if rowsAvail <= 0 then return end
+
+    sortWorlds(list)
+
+    local leftWidth  = math.floor((w - 1) / 2)
+    local dividerX   = leftWidth + 1
+    local rightWidth = w - dividerX
+
+    -- draw vertical divider from header row downwards
+    mon.setBackgroundColor(colors.black)
+    mon.setTextColor(colors.gray)
+    for y = rowStart - 1, h do
+        mon.setCursorPos(dividerX, y)
+        mon.write("|")
+    end
+
+    -- left column indexes: 1 .. rowsAvail
+    -- right column indexes: rowsAvail+1 .. rowsAvail*2
+    for i = 0, rowsAvail - 1 do
+        local row = rowStart + i
+        local leftIdx  = i + 1
+        local rightIdx = i + 1 + rowsAvail
+
+        local worldL = list[leftIdx]
+        local worldR = list[rightIdx]
+
+        if not worldL and not worldR then break end
+
+        if worldL then
+            drawWorldSegment(worldL, 1, leftWidth, row)
+        else
+            -- clear left side if no world
+            mon.setBackgroundColor(colors.black)
+            mon.setTextColor(colors.white)
+            mon.setCursorPos(1, row)
+            mon.write(string.rep(" ", leftWidth))
+        end
+
+        if worldR then
+            drawWorldSegment(worldR, dividerX + 1, rightWidth, row)
+        else
+            -- clear right side if no world
+            mon.setBackgroundColor(colors.black)
+            mon.setTextColor(colors.white)
+            mon.setCursorPos(dividerX + 1, row)
+            mon.write(string.rep(" ", rightWidth))
+        end
+    end
+
+    -- Time stamp at bottom-right
+    mon.setBackgroundColor(colors.black)
+    local time = textutils.formatTime(os.time(), true)
+    mon.setTextColor(colors.gray)
+    mon.setCursorPos(w - (#time - 1), h)
+    mon.write(time)
+end
+
+local function drawWorlds(worlds)
+    -- Split out Overall from the list
+    local overall = nil
+    local list = {}
+    for _, wld in ipairs(worlds) do
+        if wld.isOverall then
+            overall = wld
+        else
+            table.insert(list, wld)
+        end
+    end
+
+    local w, _ = mon.getSize()
+    if w >= TWO_COLUMN_WIDTH then
+        drawWorldsTwoColumn(list, overall)
+    else
+        drawWorldsSingle(list, overall)
+    end
+end
+
+local function drawError(msg)
+    mon.setBackgroundColor(colors.black)
+    mon.setTextColor(colors.red)
+    mon.clear()
+    mon.setCursorPos(1, 1)
+    mon.write("Error:")
+    mon.setCursorPos(1, 2)
+    mon.write(msg or "Unknown")
+end
+
+-------------------------
+-- MAIN LOOP
+-------------------------
+while true do
+    local lines, err = runTpsCommand()
+    if not lines then
+        drawError(err)
+    else
+        local worlds = parseTpsLines(lines)
+        if #worlds == 0 then
+            drawError("No TPS lines parsed")
+        else
+            drawWorlds(worlds)
+        end
+    end
+
+    sleep(UPDATE_INTERVAL)
+end
